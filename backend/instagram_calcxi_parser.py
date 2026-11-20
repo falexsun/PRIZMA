@@ -31,6 +31,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright, Page, Response
+from app.parsers.instagram_media import instagram_shortcode, is_target_media
 
 
 CALCXI_URL = "https://calcxi.com/instagram-reels-downloader/"
@@ -159,8 +160,22 @@ def stats_from_json(payload: Any, reel_url: str) -> ReelStats | None:
     """
     best: ReelStats | None = None
     best_score = 0
+    shortcode = instagram_shortcode(reel_url)
 
     for d in _walk(payload):
+        if (d.get("code") or d.get("shortcode")) not in (None, shortcode):
+            continue
+        matched = is_target_media(d, shortcode)
+        for key in ("url", "reel_url", "original_url", "source_url", "input_url"):
+            candidate_url = d.get(key)
+            if isinstance(candidate_url, str):
+                try:
+                    validate_reel_url(candidate_url)
+                    matched = matched or instagram_shortcode(candidate_url) == shortcode
+                except ValueError:
+                    pass
+        if not matched:
+            continue
         stats = ReelStats(reel_url=reel_url, extraction_source="network-json")
         score = 0
 
@@ -401,7 +416,6 @@ async def scrape_calcxi(
             deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
 
             best_json = None
-            best_dom = None
 
             while asyncio.get_running_loop().time() < deadline:
                 for payload in reversed(captured_json):
@@ -413,15 +427,10 @@ async def scrape_calcxi(
                         best_json = candidate
                         break
 
-                body_text = await page.locator("body").inner_text()
-                best_dom = stats_from_text(body_text, reel_url)
-
                 # One real engagement metric is enough to stop, but wait a bit if
                 # only likes arrived and views might still render.
                 complete_enough = (
                     (best_json and best_json.views is not None and best_json.likes is not None)
-                    or
-                    (best_dom and best_dom.views is not None and best_dom.likes is not None)
                 )
                 if complete_enough:
                     break
@@ -443,7 +452,10 @@ async def scrape_calcxi(
                 )
 
             # Prefer network data because it is usually exact; fill gaps from DOM.
-            result = merge_stats(best_json, best_dom, reel_url)
+            # Page-wide DOM can include example statistics unrelated to this URL.
+            if best_json is None:
+                raise BufferSiteError("Calcxi did not return metrics bound to the requested Reel")
+            result = best_json
 
             if all(
                 getattr(result, f) is None
