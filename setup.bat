@@ -1,5 +1,6 @@
 @echo off
 setlocal
+cd /d "%~dp0"
 REM Content Tracker - one-command setup for Windows
 REM Usage: setup.bat
 
@@ -80,7 +81,7 @@ if defined ACCOUNTS_SOURCE (
 
 REM 4. Build and start
 echo [setup] Building and starting containers...
-docker compose up --build -d
+docker compose up --build -d --wait --wait-timeout 180
 if errorlevel 1 (
     echo [setup] Docker startup failed. Check Docker Desktop and the logs above.
     pause

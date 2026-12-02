@@ -80,7 +80,8 @@ services:
       - ./backend/max_session.json:/app/max_session.json
       - ./vpn:/app/vpn:ro
     healthcheck:
-      test: ["CMD", "python", "-c", "import httpx; httpx.get('http://localhost:8000/health')"]
+      test: ["CMD", "python", "-c", "import httpx; httpx.get('http://localhost:8000/health', timeout=5).raise_for_status()"]
+      start_period: 40s
       interval: 30s
       timeout: 10s
       retries: 3
@@ -170,6 +171,12 @@ services:
         condition: service_healthy
     ports:
       - "0.0.0.0:5000:5000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "Promise.all(['/login','/api/health'].map(async path => { const r = await fetch('http://127.0.0.1:5000'+path, {signal: AbortSignal.timeout(4000)}); if (!r.ok) throw new Error('HTTP '+r.status); })).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
     logging:
       driver: json-file
       options:

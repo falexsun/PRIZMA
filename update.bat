@@ -1,5 +1,6 @@
 @echo off
 setlocal
+cd /d "%~dp0"
 REM Content Tracker - update existing Windows installation
 REM Usage: update.bat
 
@@ -65,7 +66,7 @@ if defined ACCOUNTS_SOURCE (
 )
 
 echo [update] Rebuilding and restarting containers...
-docker compose up --build -d
+docker compose up --build -d --wait --wait-timeout 180
 if errorlevel 1 (
     echo [update] API logs:
     docker compose logs --tail=120 api
