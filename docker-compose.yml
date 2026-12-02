@@ -182,3 +182,11 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+networks:
+  default:
+    # Docker's automatically assigned 172.19.x network overlaps NekoBox TUN.
+    name: content-tracker-network
+    ipam:
+      config:
+        - subnet: ${TRACKER_DOCKER_SUBNET:-10.203.240.0/24}
