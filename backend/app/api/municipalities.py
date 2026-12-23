@@ -14,6 +14,26 @@ from app.services.municipality_import import import_municipalities
 
 router = APIRouter(prefix="/municipalities", tags=["municipalities"], dependencies=[Depends(get_current_user)])
 PERIODS = {"7": 7, "30": 30, "90": 90, "all": None}
+METRIC_FIELDS = ("likes", "reposts", "comments", "saves", "views", "si")
+
+
+def _latest_metrics(posts):
+    return (select(LinkMetrics.link_id, *(getattr(LinkMetrics, field) for field in METRIC_FIELDS),
+                   func.row_number().over(partition_by=LinkMetrics.link_id,
+                       order_by=(LinkMetrics.fetched_at.desc(), LinkMetrics.id.desc())).label("rn"))
+            .where(LinkMetrics.link_id.in_(select(posts.c.link_id))).subquery())
+
+
+def _rank_by_si(rows: list[dict]) -> list[dict]:
+    rows.sort(key=lambda r: (not bool(r["posts_with_metrics"]), -r["si"], -r["views"], r["name"], r["id"]))
+    rank = 0
+    for row in rows:
+        if row["posts_with_metrics"]:
+            rank += 1
+            row["rank"] = rank
+        else:
+            row["rank"] = None
+    return rows
 
 
 async def group_statistics(db: AsyncSession, user: User, period: str = "30", scope: str = "municipalities") -> list[dict]:
@@ -42,12 +62,8 @@ async def group_statistics(db: AsyncSession, user: User, period: str = "30", sco
     if days:
         posts_query = posts_query.where(SubscriptionPost.post_created_at >= datetime.now(timezone.utc) - timedelta(days=days))
     posts = posts_query.distinct().subquery()
-    latest = (select(LinkMetrics.link_id, LinkMetrics.likes, LinkMetrics.reposts, LinkMetrics.comments,
-                     LinkMetrics.saves, LinkMetrics.views, LinkMetrics.si,
-                     func.row_number().over(partition_by=LinkMetrics.link_id,
-                         order_by=(LinkMetrics.fetched_at.desc(), LinkMetrics.id.desc())).label("rn"))
-              .where(LinkMetrics.link_id.in_(select(posts.c.link_id))).subquery())
-    metric_fields = ("likes", "reposts", "comments", "saves", "views", "si")
+    latest = _latest_metrics(posts)
+    metric_fields = METRIC_FIELDS
     stats = (await db.execute(
         select(posts.c.group_id, func.count().label("posts_count"),
                func.count(latest.c.link_id).label("posts_with_metrics"),
@@ -68,15 +84,7 @@ async def group_statistics(db: AsyncSession, user: User, period: str = "30", sco
                         "posts_count": total.get("posts_count", 0), "posts_with_metrics": measured,
                         **{field: total.get(field, 0) for field in metric_fields},
                         "average_si": round(total.get("si", 0) / measured, 2) if measured else 0})
-    results.sort(key=lambda r: (not bool(r["posts_with_metrics"]), -r["si"], -r["views"], r["name"]))
-    rank = 0
-    for row in results:
-        if row["posts_with_metrics"]:
-            rank += 1
-            row["rank"] = rank
-        else:
-            row["rank"] = None
-    return results
+    return _rank_by_si(results)
 
 
 @router.post("/import")
@@ -134,21 +142,83 @@ async def _owned_group(db: AsyncSession, user: User, group_id: int):
     return group
 
 
+async def source_statistics(db: AsyncSession, user: User, group_id: int, period: str = "30") -> list[dict]:
+    await _owned_group(db, user, group_id)
+    sources = (await db.scalars(
+        select(Subscription).join(monitoring_group_sources,
+            monitoring_group_sources.c.subscription_id == Subscription.id)
+        .where(monitoring_group_sources.c.group_id == group_id)
+    )).all()
+    if not sources:
+        return []
+    posts_query = (select(SubscriptionPost.subscription_id, SubscriptionPost.link_id)
+                   .where(SubscriptionPost.subscription_id.in_([s.id for s in sources]),
+                          SubscriptionPost.link_id.is_not(None)))
+    days = PERIODS[period]
+    if days:
+        posts_query = posts_query.where(SubscriptionPost.post_created_at >= datetime.now(timezone.utc) - timedelta(days=days))
+    posts = posts_query.distinct().subquery()
+    latest = _latest_metrics(posts)
+    stats = (await db.execute(
+        select(posts.c.subscription_id, func.count().label("posts_count"),
+               func.count(latest.c.link_id).label("posts_with_metrics"),
+               *(func.coalesce(func.sum(latest.c[field]), 0).label(field) for field in METRIC_FIELDS))
+        .outerjoin(latest, (latest.c.link_id == posts.c.link_id) & (latest.c.rn == 1))
+        .group_by(posts.c.subscription_id)
+    )).mappings().all()
+    totals = {r["subscription_id"]: r for r in stats}
+    rows = []
+    for source in sources:
+        total = totals.get(source.id, {})
+        measured = total.get("posts_with_metrics", 0)
+        rows.append({"id": source.id, "name": source.name, "source_url": source.source_url,
+                     "is_active": source.is_active, "message_id": source.message_id,
+                     "last_checked_at": source.last_checked_at, "next_check_at": source.next_check_at,
+                     "last_error": source.last_error, "posts_count": total.get("posts_count", 0),
+                     "posts_with_metrics": measured,
+                     **{field: total.get(field, 0) for field in METRIC_FIELDS},
+                     "average_si": round(total.get("si", 0) / measured, 2) if measured else 0})
+    return _rank_by_si(rows)
+
+
 @router.get("/{group_id}/sources")
 async def group_sources(group_id: int, page: int = Query(1, ge=1),
-                        search: str = "", user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    await _owned_group(db, user, group_id)
-    query = (select(Subscription).join(monitoring_group_sources,
-             monitoring_group_sources.c.subscription_id == Subscription.id)
-             .where(monitoring_group_sources.c.group_id == group_id))
+                        search: str = "", period: str = Query("30", pattern="^(7|30|90|all)$"),
+                        order: str = Query("name", pattern="^(name|rating)$"),
+                        user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    rows = await source_statistics(db, user, group_id, period)
+    if order == "name":
+        rows.sort(key=lambda r: (r["name"], r["id"]))
     if search:
-        query = query.where(Subscription.name.ilike(f"%{search}%"))
-    total = await db.scalar(select(func.count()).select_from(query.subquery()))
-    subs = (await db.scalars(query.order_by(Subscription.name, Subscription.id).offset((page - 1) * 50).limit(50))).all()
-    return {"total": total, "page": page, "items": [
-        {"id": s.id, "name": s.name, "source_url": s.source_url, "is_active": s.is_active,
-         "message_id": s.message_id, "last_checked_at": s.last_checked_at,
-         "next_check_at": s.next_check_at, "last_error": s.last_error} for s in subs]}
+        rows = [r for r in rows if search.casefold() in r["name"].casefold()]
+    return {"total": len(rows), "page": page, "items": rows[(page - 1) * 50:page * 50]}
+
+
+@router.get("/{group_id}/sources/export")
+async def export_sources(group_id: int, period: str = Query("30", pattern="^(7|30|90|all)$"),
+                         search: str = "", user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    rows = await source_statistics(db, user, group_id, period)
+    if search:
+        rows = [r for r in rows if search.casefold() in r["name"].casefold()]
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Рейтинг сообществ"
+    sheet.append(["Место", "Сообщество", "URL", "Публикаций", "С метриками", "Лайки", "Репосты",
+                  "Комментарии", "Сохранения", "Просмотры", "Si", "Средний Si"])
+    keys = ("rank", "name", "source_url", "posts_count", "posts_with_metrics", *METRIC_FIELDS, "average_si")
+    for row in rows:
+        sheet.append([row[key] for key in keys])
+        sheet.cell(sheet.max_row, 2).data_type = "s"
+        sheet.cell(sheet.max_row, 3).data_type = "s"
+    sheet.freeze_panes = "C2"
+    sheet.auto_filter.ref = sheet.dimensions
+    sheet.column_dimensions["B"].width = 65
+    sheet.column_dimensions["C"].width = 40
+    stream = io.BytesIO()
+    workbook.save(stream)
+    stream.seek(0)
+    return StreamingResponse(stream, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f"attachment; filename=group_{group_id}_rating_{period}.xlsx"})
 
 
 @router.post("/{group_id}/check")

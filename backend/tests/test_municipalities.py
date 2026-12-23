@@ -5,7 +5,7 @@ import openpyxl
 import pytest
 from sqlalchemy import func, select
 
-from app.api.municipalities import group_sources, group_statistics
+from app.api.municipalities import export_sources, group_sources, group_statistics, source_statistics
 from app.models import Link, LinkMetrics, MonitoringGroup, Subscription, SubscriptionPost, User, monitoring_group_sources
 from app.models.enums import Platform, UserRole
 from app.services.municipality_import import import_municipalities, parse_municipal_workbook
@@ -101,3 +101,77 @@ def test_hyperlinks_are_read_without_importing_broken_metrics():
     w.save(out)
     rows, errors = parse_municipal_workbook(out.getvalue())
     assert not errors and rows[0].source_id == "123"
+
+
+@pytest.mark.asyncio
+async def test_source_rating_matches_group_totals_and_period(db_session):
+    user = await admin(db_session)
+    await import_municipalities(db_session, user, workbook([
+        ["Первый МО", "Школа", "https://vk.com/club123"],
+        ["Первый МО", "Библиотека", "https://vk.com/club456"],
+        ["Первый МО", "Нет данных", "https://vk.com/club789"],
+        ["Второй МО", "Чужое сообщество", "https://vk.com/club999"],
+    ]), 120, False)
+    group = await db_session.scalar(select(MonitoringGroup).where(MonitoringGroup.name == "Первый МО"))
+    now = datetime.now(timezone.utc)
+    for source_id, age, si in [("123", 1, 5), ("456", 10, 20), ("999", 1, 999)]:
+        sub = await db_session.scalar(select(Subscription).where(Subscription.source_id == source_id))
+        link = Link(message_id=sub.message_id, platform=Platform.vk,
+                    url_raw=f"https://vk.com/wall-{source_id}_1", url_normalized=f"https://vk.com/wall-{source_id}_1")
+        db_session.add(link)
+        await db_session.flush()
+        db_session.add(SubscriptionPost(subscription_id=sub.id, link_id=link.id, post_external_id="1", post_created_at=now - timedelta(days=age)))
+        db_session.add_all([LinkMetrics(link_id=link.id, si=1000, views=10000, fetched_at=now - timedelta(minutes=5)),
+                            LinkMetrics(link_id=link.id, likes=si, si=si, views=si * 10, fetched_at=now)])
+    await db_session.flush()
+    rows = await source_statistics(db_session, user, group.id, "30")
+    assert [r["name"] for r in rows] == ["Библиотека", "Школа", "Нет данных"]
+    assert [r["rank"] for r in rows] == [1, 2, None]
+    assert sum(r["si"] for r in rows) == 25
+    totals = next(g for g in await group_statistics(db_session, user, "30") if g["id"] == group.id)
+    for field in ("si", "views", "likes", "posts_count", "posts_with_metrics"):
+        assert sum(r[field] for r in rows) == totals[field]
+    week = await source_statistics(db_session, user, group.id, "7")
+    assert week[0]["name"] == "Школа" and week[0]["rank"] == 1
+    assert next(r for r in week if r["name"] == "Библиотека")["rank"] is None
+
+
+@pytest.mark.asyncio
+async def test_source_ranks_survive_pagination_search_and_export(db_session):
+    user = await admin(db_session)
+    await import_municipalities(db_session, user, workbook([
+        ["Первый МО", f"Источник {n:02}", f"https://vk.com/club{n}"] for n in range(1, 52)
+    ]), 120, False)
+    group = await db_session.scalar(select(MonitoringGroup))
+    for sub in (await db_session.scalars(select(Subscription))).all():
+        link = Link(message_id=sub.message_id, platform=Platform.vk, url_raw=f"https://vk.com/wall-{sub.source_id}_1", url_normalized=f"https://vk.com/wall-{sub.source_id}_1")
+        db_session.add(link)
+        await db_session.flush()
+        db_session.add(SubscriptionPost(subscription_id=sub.id, link_id=link.id, post_external_id="1", post_created_at=datetime.now(timezone.utc)))
+        db_session.add(LinkMetrics(link_id=link.id, si=1000 - int(sub.source_id)))
+    await db_session.flush()
+    page = await group_sources(group.id, page=2, search="", period="30", order="rating", user=user, db=db_session)
+    assert page["total"] == 51 and len(page["items"]) == 1
+    assert page["items"][0]["rank"] == 51
+    filtered = await group_sources(group.id, page=1, search="Источник 51", period="30", order="rating", user=user, db=db_session)
+    assert filtered["items"][0]["rank"] == 51
+    response = await export_sources(group.id, period="30", search="", user=user, db=db_session)
+    content = b"".join([chunk async for chunk in response.body_iterator])
+    sheet = openpyxl.load_workbook(io.BytesIO(content)).active
+    assert sheet.max_row == 52
+    assert sheet.cell(52, 1).value == 51
+    assert sheet.cell(2, 11).value == 999
+
+
+@pytest.mark.asyncio
+async def test_source_rating_rejects_another_users_group(db_session):
+    from fastapi import HTTPException
+    user = await admin(db_session)
+    await import_municipalities(db_session, user, workbook([["Первый МО", "Школа", "https://vk.com/club123"]]), 120, False)
+    group = await db_session.scalar(select(MonitoringGroup))
+    other = User(login="stranger", password_hash="unused", org_name="Other", department="Other", role=UserRole.org_user)
+    db_session.add(other)
+    await db_session.flush()
+    with pytest.raises(HTTPException) as exc:
+        await source_statistics(db_session, other, group.id, "30")
+    assert exc.value.status_code == 404

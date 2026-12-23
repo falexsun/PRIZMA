@@ -17,6 +17,8 @@ interface District {
 interface Source {
   id: number; name: string; source_url: string; is_active: boolean;
   message_id: number | null; last_checked_at: string | null; next_check_at: string | null; last_error: string | null;
+  rank: number | null; posts_count: number; posts_with_metrics: number; likes: number;
+  reposts: number; comments: number; saves: number; views: number; si: number; average_si: number;
 }
 interface ImportReport {
   rows: number; unique_sources: number; groups: number; municipalities: number;
@@ -35,6 +37,7 @@ export default function MunicipalitiesPage() {
   const [selected, setSelected] = useState<District | null>(null);
   const [page, setPage] = useState(1);
   const [sourceSearch, setSourceSearch] = useState("");
+  const [sourceView, setSourceView] = useState("rating");
   const [modal, setModal] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [interval, setInterval] = useState(120);
@@ -49,8 +52,8 @@ export default function MunicipalitiesPage() {
     refetchInterval: 60000,
   });
   const sources = useQuery<{ items: Source[]; total: number }>({
-    queryKey: ["municipality-sources", selected?.id, page, sourceSearch],
-    queryFn: async () => (await api.get(`/municipalities/${selected!.id}/sources`, { params: { page, search: sourceSearch } })).data,
+    queryKey: ["municipality-sources", selected?.id, page, sourceSearch, period, sourceView],
+    queryFn: async () => (await api.get(`/municipalities/${selected!.id}/sources`, { params: { page, search: sourceSearch, period, order: sourceView === "rating" ? "rating" : "name" } })).data,
     enabled: selected !== null, refetchInterval: 30000,
   });
   async function refresh() {
@@ -72,9 +75,10 @@ export default function MunicipalitiesPage() {
   }
   async function exportRating() {
     try {
-      const { data } = await api.get("/municipalities/export", { params: { period, scope }, responseType: "blob" });
+      const path = selected ? `/municipalities/${selected.id}/sources/export` : "/municipalities/export";
+      const { data } = await api.get(path, { params: { period, scope, search: selected ? sourceSearch : undefined }, responseType: "blob" });
       const url = URL.createObjectURL(data); const a = document.createElement("a");
-      a.href = url; a.download = `municipalities_${period}.xlsx`; a.click(); URL.revokeObjectURL(url);
+      a.href = url; a.download = selected ? `group_${selected.id}_rating_${period}.xlsx` : `municipalities_${period}.xlsx`; a.click(); URL.revokeObjectURL(url);
     } catch { setError("Не удалось выгрузить рейтинг"); }
   }
   async function checkGroup() {
@@ -92,7 +96,7 @@ export default function MunicipalitiesPage() {
       <h1 className="text-xl font-semibold">Муниципалитеты</h1>
       <div className="flex gap-2">
         <button className="btn secondary" title="Обновить" onClick={refresh}><RefreshCw className="h-4 w-4" /></button>
-        <button className="btn secondary" onClick={exportRating}><Download className="h-4 w-4" />Excel</button>
+        <button className="btn secondary" title={selected ? "Выгрузить рейтинг сообществ" : "Выгрузить рейтинг МО"} onClick={exportRating}><Download className="h-4 w-4" />Excel</button>
         {user?.role === "admin" && <button className="btn primary" onClick={() => { setModal(true); setReport(null); setFile(null); setError(null); }}><FileUp className="h-4 w-4" />Импорт</button>}
       </div>
     </div>
@@ -103,7 +107,7 @@ export default function MunicipalitiesPage() {
         {[["municipalities", "МО и ГО"], ["departments", "Ведомства"], ["all", "Все"]].map(([value, label]) =>
           <button role="tab" aria-selected={scope === value} key={value} onClick={() => { setScope(value); setSelected(null); }} className={`rounded px-3 py-2 text-sm ${scope === value ? "bg-blue-100 font-medium text-blue-800 dark:bg-blue-950 dark:text-blue-200" : "text-slate-500"}`}>{label}</button>)}
       </div>
-      <select aria-label="Период рейтинга" className="w-36" value={period} onChange={e => setPeriod(e.target.value)}>
+      <select aria-label="Период рейтинга" className="w-36" value={period} onChange={e => { setPeriod(e.target.value); setPage(1); }}>
         <option value="7">7 дней</option><option value="30">30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option>
       </select>
       <div className="relative min-w-48 flex-1"><Search className="absolute left-3 top-3 h-4 w-4 text-slate-400" /><input className="input pl-9" aria-label="Поиск МО" placeholder="Поиск МО" value={search} onChange={e => setSearch(e.target.value)} /></div>
@@ -121,7 +125,7 @@ export default function MunicipalitiesPage() {
           {!isLoading && !visible.length && <tr><td colSpan={10} className="p-6 text-center text-slate-500">Нет групп</td></tr>}
           {visible.map(g => <tr key={g.id} className="border-t border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800">
             <td className="table-cell tabular-nums">{g.rank ?? "—"}</td>
-            <td className="table-cell min-w-48 max-w-md"><button className="text-left font-medium text-blue-700 dark:text-blue-300" onClick={() => { setSelected(g); setPage(1); setSourceSearch(""); }}>{g.name}</button></td>
+            <td className="table-cell min-w-48 max-w-md"><button className="text-left font-medium text-blue-700 dark:text-blue-300" onClick={() => { setSelected(g); setSourceView("rating"); setPage(1); setSourceSearch(""); }}>{g.name}</button></td>
             {[g.sources_count, g.checked_sources, g.error_sources, g.posts_count, g.posts_with_metrics, g.views].map((n, i) => <td key={i} className={`table-cell tabular-nums ${i === 2 && n ? "text-red-600" : ""}`}>{number(n)}</td>)}
             <td className="table-cell font-semibold tabular-nums" title={!g.posts_with_metrics ? "Ожидает данных" : undefined}>{g.posts_with_metrics ? number(g.si) : "—"}</td>
             <td className="table-cell tabular-nums">{g.posts_with_metrics ? number(g.average_si) : "—"}</td>
@@ -131,14 +135,26 @@ export default function MunicipalitiesPage() {
     </div>}
     {selected && <section className="mt-8 border-t border-slate-200 pt-5 dark:border-slate-700">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-semibold">{selected.name}</h2><div className="flex items-center gap-2"><button className="btn secondary" onClick={checkGroup}><RefreshCw className="h-4 w-4" />Проверить</button><button title="Закрыть сообщества" className="btn secondary" onClick={() => setSelected(null)}><X className="h-4 w-4" /></button></div></div>
+      <div role="tablist" aria-label="Сообщества группы" className="mb-4 flex flex-wrap gap-1 border-b border-slate-200 pb-2 dark:border-slate-700">
+        {[["rating", "Рейтинг сообществ"], ["monitoring", "Мониторинг"]].map(([value, label]) => <button key={value} role="tab" aria-selected={sourceView === value} onClick={() => { setSourceView(value); setPage(1); }} className={`rounded px-3 py-2 text-sm ${sourceView === value ? "bg-blue-100 font-medium text-blue-800 dark:bg-blue-950 dark:text-blue-200" : "text-slate-500"}`}>{label}</button>)}
+      </div>
       <input className="input mb-3 max-w-md" aria-label="Поиск сообщества" placeholder="Поиск сообщества" value={sourceSearch} onChange={e => { setSourceSearch(e.target.value); setPage(1); }} />
       {sources.error && <p role="alert" className="mb-3 text-sm text-red-600">Не удалось загрузить сообщества</p>}
-      <div className="overflow-x-auto"><table className="w-full text-sm"><thead className="table-header"><tr><th className="table-header">Сообщество</th><th className="table-header">Последняя проверка</th><th className="table-header">Состояние</th><th className="table-header">Действия</th></tr></thead><tbody>
-        {sources.isLoading && <tr><td className="p-4" colSpan={4}>Загрузка...</td></tr>}
-        {!sources.isLoading && !sources.data?.items.length && <tr><td className="p-4 text-slate-500" colSpan={4}>Сообщества не найдены</td></tr>}
+      <div className="overflow-x-auto"><table className="w-full text-sm"><thead className="table-header"><tr>
+        {sourceView === "rating" && <th className="table-header">Место</th>}<th className="table-header">Сообщество</th>
+        {sourceView === "rating" ? ["Публикаций", "С метриками", "Лайки", "Репосты", "Комментарии", "Сохранения", "Просмотры", "Si", "Средний Si"].map(h => <th key={h} className="table-header whitespace-nowrap">{h}</th>) : <><th className="table-header">Последняя проверка</th><th className="table-header">Состояние</th></>}
+        <th className="table-header">Действия</th></tr></thead><tbody>
+        {sources.isLoading && <tr><td className="p-4" colSpan={sourceView === "rating" ? 12 : 4}>Загрузка...</td></tr>}
+        {!sources.isLoading && !sources.data?.items.length && <tr><td className="p-4 text-slate-500" colSpan={sourceView === "rating" ? 12 : 4}>Сообщества не найдены</td></tr>}
         {sources.data?.items.map(s => <tr key={s.id} className="border-t border-slate-200 dark:border-slate-700">
-          <td className="table-cell min-w-48 max-w-lg break-words">{s.name}</td><td className="table-cell whitespace-nowrap">{date(s.last_checked_at)}</td>
-          <td className="table-cell max-w-xs"><span className={s.last_error ? "text-red-600" : "text-slate-500"} title={s.last_error || undefined}>{!s.is_active ? "Приостановлено" : s.last_error || (s.last_checked_at ? "Мониторинг" : "В очереди")}</span></td>
+          {sourceView === "rating" && <td className="table-cell tabular-nums">{s.rank ?? "—"}</td>}
+          <td className="table-cell min-w-64 max-w-lg break-words">{s.name}</td>
+          {sourceView === "rating" ? <>
+            {[s.posts_count, s.posts_with_metrics, s.likes, s.reposts, s.comments, s.saves, s.views].map((n, i) => <td key={i} className="table-cell tabular-nums">{number(n)}</td>)}
+            <td className="table-cell font-semibold tabular-nums" title={!s.posts_with_metrics ? "Ожидает данных" : undefined}>{s.posts_with_metrics ? number(s.si) : "—"}</td>
+            <td className="table-cell tabular-nums">{s.posts_with_metrics ? number(s.average_si) : "—"}</td>
+          </> : <><td className="table-cell whitespace-nowrap">{date(s.last_checked_at)}</td>
+            <td className="table-cell max-w-xs"><span className={s.last_error ? "text-red-600" : "text-slate-500"} title={s.last_error || undefined}>{!s.is_active ? "Приостановлено" : s.last_error || (s.last_checked_at ? "Мониторинг" : "В очереди")}</span></td></>}
           <td className="table-cell"><div className="flex gap-2"><a href={s.source_url} target="_blank" rel="noreferrer" title="Открыть сообщество"><ExternalLink className="h-4 w-4" /></a>{s.message_id && <Link href={`/messages/${s.message_id}`} title="Публикации и метрики"><Eye className="h-4 w-4" /></Link>}<button title={s.is_active ? "Приостановить" : "Возобновить"} onClick={() => toggle(s)}>{s.is_active ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}</button></div></td>
         </tr>)}
       </tbody></table></div>
