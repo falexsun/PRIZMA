@@ -1,17 +1,17 @@
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.deps import get_current_user
 from app.db.session import get_db
-from app.models import Link, LinkMetrics, Message, User, Subscription, SubscriptionPost
+from app.models import Link, LinkMetrics, Message, User, Subscription, SubscriptionPost, MessageMetricsSnapshot
 from app.models.enums import Platform, Tone
 from app.schemas.subscription import (
     SubscriptionCreate, SubscriptionOut, SubscriptionPostOut, SubscriptionUpdate,
@@ -218,39 +218,22 @@ async def list_subscriptions(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[SubscriptionOut]:
-    query = select(Subscription).options(selectinload(Subscription.posts))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+    counts = (select(SubscriptionPost.subscription_id, func.count().label("posts_count"),
+                     func.sum(case((SubscriptionPost.post_created_at >= cutoff, 1), else_=0)).label("active_count"))
+              .group_by(SubscriptionPost.subscription_id).subquery())
+    query = (select(Subscription, counts.c.posts_count, counts.c.active_count,
+                    MessageMetricsSnapshot.si_total, MessageMetricsSnapshot.views_total)
+             .outerjoin(counts, counts.c.subscription_id == Subscription.id)
+             .outerjoin(MessageMetricsSnapshot, MessageMetricsSnapshot.message_id == Subscription.message_id))
     if user.role.value != "admin":
         query = query.where(Subscription.user_id == user.id)
     query = query.order_by(Subscription.created_at.desc())
 
-    subs = (await db.execute(query)).scalars().unique().all()
-    now = datetime.now(timezone.utc)
+    subs = (await db.execute(query)).all()
 
     result = []
-    for s in subs:
-        posts_count = len(s.posts)
-        active_count = sum(
-            1 for p in s.posts
-            if (now - p.post_created_at.replace(tzinfo=timezone.utc)).total_seconds() < 86400
-        )
-        # Calculate SI and views totals from latest metrics of each link
-        si_total = 0
-        views_total = 0
-        link_ids = [p.link_id for p in s.posts if p.link_id]
-        if link_ids:
-            metrics_rows = (
-                await db.execute(
-                    select(LinkMetrics)
-                    .where(LinkMetrics.link_id.in_(link_ids))
-                    .order_by(LinkMetrics.fetched_at.desc())
-                )
-            ).scalars().all()
-            seen_links: set[int] = set()
-            for m in metrics_rows:
-                if m.link_id not in seen_links:
-                    seen_links.add(m.link_id)
-                    si_total += m.si
-                    views_total += m.views
+    for s, posts_count, active_count, si_total, views_total in subs:
         result.append(SubscriptionOut(
             id=s.id, platform=s.platform, source_url=s.source_url,
             source_id=s.source_id, name=s.name, screen_name=s.screen_name,
@@ -258,8 +241,9 @@ async def list_subscriptions(
             backfill=s.backfill, backfill_completed=s.backfill_completed,
             check_interval_minutes=s.check_interval_minutes,
             last_checked_at=s.last_checked_at, message_id=s.message_id,
-            posts_count=posts_count, active_posts_count=active_count,
-            si_total=si_total, views_total=views_total,
+            posts_count=posts_count or 0, active_posts_count=active_count or 0,
+            si_total=si_total or 0, views_total=views_total or 0,
+            next_check_at=s.next_check_at, last_error=s.last_error,
             created_at=s.created_at,
         ))
     return result

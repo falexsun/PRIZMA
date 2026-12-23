@@ -25,6 +25,8 @@ class SubscriptionOut(BaseModel):
     backfill_completed: bool
     check_interval_minutes: int
     last_checked_at: datetime | None
+    next_check_at: datetime | None = None
+    last_error: str | None = None
     message_id: int | None
     posts_count: int = 0
     active_posts_count: int = 0

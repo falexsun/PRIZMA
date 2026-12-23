@@ -1,6 +1,10 @@
+import logging
+
 from celery import Celery
 
 from app.core.config import settings
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # ---------------------------------------------------------------------------
 # Queue architecture:
@@ -54,6 +58,6 @@ celery_app.conf.beat_schedule = {
     },
     "check-all-subscriptions": {
         "task": "app.workers.tasks.check_all_subscriptions",
-        "schedule": 300.0,
+        "schedule": 60.0,
     },
 }

@@ -1,4 +1,5 @@
 import asyncio
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -37,14 +38,14 @@ def _queue_for_platform(platform: str) -> str:
 @celery_app.task(name="app.workers.tasks.enqueue_due_fetch_jobs")
 def enqueue_due_fetch_jobs() -> int:
     now = datetime.now(timezone.utc)
-    MAX_BATCH = 5000  # Enqueue all due jobs; workers are rate-limited per platform anyway
+    MAX_BATCH = 100
 
     with SyncSessionLocal() as session:
         # Clean up zombie in_progress jobs stuck for > 5 minutes (hard timeout kills)
         zombie_cutoff = now - timedelta(minutes=5)
         zombies = session.execute(
             select(FetchJob)
-            .where(FetchJob.status == FetchStatus.in_progress, FetchJob.created_at < zombie_cutoff)
+            .where(FetchJob.status == FetchStatus.in_progress, FetchJob.next_run_at < zombie_cutoff)
             .limit(500)
         ).scalars().all()
         zombie_count = 0
@@ -68,6 +69,7 @@ def enqueue_due_fetch_jobs() -> int:
                     FetchJob.status.in_([FetchStatus.pending, FetchStatus.unavailable]),
                     FetchJob.next_run_at <= now,
                 )
+                .order_by(FetchJob.next_run_at, FetchJob.id)
                 .limit(MAX_BATCH)
             )
             .scalars()
@@ -83,6 +85,7 @@ def enqueue_due_fetch_jobs() -> int:
                 job_platforms[job.id] = link.platform.value
             job_ids.append(job.id)
             job.status = FetchStatus.in_progress
+            job.next_run_at = now
         session.commit()
 
     for job_id in job_ids:
@@ -202,7 +205,14 @@ def fetch_link_metrics(self, fetch_job_id: int) -> None:
                 job.last_error = None
                 session.commit()
         else:
-            job.status = FetchStatus.success
+            subscription_post = session.execute(
+                select(SubscriptionPost).where(SubscriptionPost.link_id == link.id).limit(1)
+            ).scalar_one_or_none()
+            if subscription_post is not None and (now - subscription_post.post_created_at.replace(tzinfo=timezone.utc)).total_seconds() < 86400:
+                job.status = FetchStatus.pending
+                job.next_run_at = now + timedelta(minutes=30)
+            else:
+                job.status = FetchStatus.success
             job.last_error = None
             session.commit()
 
@@ -228,14 +238,8 @@ POST_MAX_AGE_HOURS = 24
 
 def _vk_rate_limit_sync() -> None:
     """Wait until a rate-limit slot is available (shared across all workers via Redis)."""
-    r = redis.from_url(settings.redis_url, decode_responses=True)
-    for _ in range(40):
-        now = time.time()
-        last = float(r.get("vk:rate_limit:last_ts") or 0)
-        if now - last >= 0.5:
-            r.set("vk:rate_limit:last_ts", now, ex=60)
-            return
-        time.sleep(0.05)
+    from app.services.vk_rate_limit import wait_for_vk_slot
+    wait_for_vk_slot()
 
 
 def _fetch_vk_wall_page_sync(group_id: int, count: int = 20, offset: int = 0) -> tuple[list[dict], int]:
@@ -535,23 +539,45 @@ def check_all_subscriptions() -> int:
     now = datetime.now(timezone.utc)
     with SyncSessionLocal() as session:
         config_service.refresh_settings_sync(session)
-        subs = session.execute(select(Subscription).where(Subscription.is_active == True)).scalars().all()
+        subs = session.execute(
+            select(Subscription).where(Subscription.is_active == True,
+                (Subscription.next_check_at.is_(None)) | (Subscription.next_check_at <= now))
+            .order_by(Subscription.next_check_at.asc().nullsfirst(), Subscription.id)
+            .limit(100).with_for_update(skip_locked=True)
+        ).scalars().all()
         enqueued = 0
+        due_ids = []
         for sub in subs:
-            if sub.last_checked_at is not None:
+            if sub.next_check_at is None and sub.last_checked_at is not None:
                 last = sub.last_checked_at
                 if last.tzinfo is None:
                     last = last.replace(tzinfo=timezone.utc)
                 if (now - last).total_seconds() / 60 < sub.check_interval_minutes:
+                    sub.next_check_at = last + timedelta(minutes=sub.check_interval_minutes)
                     continue
-            check_subscription_posts.apply_async(args=[sub.id], queue=QUEUE_HEAVY)
+            sub.next_check_at = now + timedelta(minutes=15)
+            due_ids.append(sub.id)
             enqueued += 1
+        session.commit()
+        for sub_id in due_ids:
+            check_subscription_posts.apply_async(args=[sub_id], queue=QUEUE_HEAVY)
     return enqueued
 
 
 @celery_app.task(name="app.workers.tasks.check_subscription_posts", bind=True, max_retries=2)
 def check_subscription_posts(self, subscription_id: int) -> dict:
     """Check a single subscription for new posts and create links + fetch jobs."""
+    with redis.from_url(settings.redis_url) as client:
+        key = f"subscription:checking:{subscription_id}"
+        if not client.set(key, "1", nx=True, ex=150):
+            return {"status": "already_checking"}
+        try:
+            return _check_subscription_posts(self, subscription_id)
+        finally:
+            client.delete(key)
+
+
+def _check_subscription_posts(task, subscription_id: int) -> dict:
     now = datetime.now(timezone.utc)
 
     with SyncSessionLocal() as session:
@@ -574,9 +600,10 @@ def check_subscription_posts(self, subscription_id: int) -> dict:
         try:
             discovered = discover_posts(sub.platform, sub.source_id, backfill=is_backfill)
         except Exception as exc:
-            sub.last_checked_at = now
+            sub.last_error = re.sub(r"(access_token=)[^&\s]+", r"\1[redacted]", str(exc) or type(exc).__name__)[:1000]
+            sub.next_check_at = now + timedelta(minutes=15)
             session.commit()
-            raise self.retry(exc=exc, countdown=120)
+            raise task.retry(exc=exc, countdown=120)
 
         existing_posts = session.execute(
             select(SubscriptionPost.post_external_id).where(SubscriptionPost.subscription_id == sub.id)
@@ -595,7 +622,7 @@ def check_subscription_posts(self, subscription_id: int) -> dict:
             )
             sub.backfill_completed = True
         else:
-            cutoff = sub.last_checked_at or now
+            cutoff = sub.last_checked_at or (now - timedelta(days=1))
             if cutoff.tzinfo is None:
                 cutoff = cutoff.replace(tzinfo=timezone.utc)
             new_count = _add_subscription_posts(
@@ -610,6 +637,8 @@ def check_subscription_posts(self, subscription_id: int) -> dict:
             message.snapshot.links_count = len(all_links)
 
         sub.last_checked_at = now
+        sub.last_error = None
+        sub.next_check_at = now + timedelta(minutes=sub.check_interval_minutes)
         session.commit()
 
         return {

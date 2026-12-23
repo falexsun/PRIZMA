@@ -1,8 +1,6 @@
 import asyncio
-import time
 
 import httpx
-import redis
 from urllib.parse import urlparse
 
 from app.core.config import settings
@@ -14,22 +12,10 @@ from app.models.enums import Platform
 VK_API_BASE = "https://api.vk.com/method"
 VK_API_VERSION = "5.199"
 
-# Distributed rate limiter via Redis — shared across all Celery worker processes.
-# VK allows ~3 req/sec; we use 350ms minimum interval (~2.8 req/sec).
-_VK_RATE_KEY = "vk:rate_limit:last_ts"
-_VK_MIN_INTERVAL = 0.35  # seconds between requests (~2.8 req/sec, within VK's 3/sec limit)
-
-
 def _vk_rate_limit_sync() -> None:
     """Wait until a rate-limit slot is available (shared across all workers via Redis)."""
-    r = redis.from_url(settings.redis_url, decode_responses=True)
-    for _ in range(40):  # max ~2 seconds of waiting
-        now = time.time()
-        last = float(r.get(_VK_RATE_KEY) or 0)
-        if now - last >= _VK_MIN_INTERVAL:
-            r.set(_VK_RATE_KEY, now, ex=60)
-            return
-        time.sleep(0.05)
+    from app.services.vk_rate_limit import wait_for_vk_slot
+    wait_for_vk_slot()
 
 
 def _is_video_or_clip(normalized_url: str) -> bool:

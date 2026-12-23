@@ -41,15 +41,8 @@ VK_API_VERSION = "5.199"
 
 
 def _vk_rate_limit() -> None:
-    import redis
-    r = redis.from_url(settings.redis_url, decode_responses=True)
-    for _ in range(40):
-        now = time.time()
-        last = float(r.get("vk:rate_limit:last_ts") or 0)
-        if now - last >= 0.5:
-            r.set("vk:rate_limit:last_ts", now, ex=60)
-            return
-        time.sleep(0.05)
+    from app.services.vk_rate_limit import wait_for_vk_slot
+    wait_for_vk_slot()
 
 
 def _vk_wall_get(owner_id: int, count: int = 20, offset: int = 0) -> list[dict]:
@@ -125,7 +118,7 @@ def discover_vk(source_id: str, backfill: bool = False) -> list[DiscoveredPost]:
                 break
             offset += 100
     else:
-        all_items = _vk_wall_get(wall_owner_id, count=20)
+        all_items = _vk_wall_get(wall_owner_id, count=100)
 
     posts: list[DiscoveredPost] = []
     for item in all_items:
